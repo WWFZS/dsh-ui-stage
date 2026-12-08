@@ -46,6 +46,9 @@ run(['tools/boot-runtime.mjs'])
 step('设置页行为测试（client.js）')
 run(['tools/client-test.mjs'])
 
+step('壁纸视频播放自愈测试（client.js 的 createWallpaperLayer）')
+run(['tools/wallpaper-playback-test.mjs'])
+
 step('自我管理测试（卸载 / 更新）')
 run(['lib/self-manage-test.mjs'])
 

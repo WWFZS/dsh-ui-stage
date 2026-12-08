@@ -2891,6 +2891,56 @@ window.__ModuleLoader__.load({
       /** 幕（半透明覆盖层）与素材本体分开：改浓度只需要改幕的 opacity。 */
       let scrimEl = null
       let mediaEl = null
+      /**
+       * 强制重建时"等首帧"的新节点。
+       *
+       * 重建是最后一次尝试，不能比卡住本身更难看：先让新节点把首帧解出来再换掉旧节点，
+       * 中间旧节点（哪怕冻着）一直占着画面。为 null 表示没有待换入的节点。
+       */
+      let swapPending = null
+      /**
+       * 插件自己记录的播放意图，不能读 video.autoplay。
+       *
+       * autoplay 是浏览器可以改写的属性：Electron 的媒体策略、后台/遮挡优化、
+       * 甚至一次失败的自动起播都可能让它与配置不一致。过去 visibilitychange
+       * 和看门狗都拿它当"该不该播"的开关，于是冷启动停住后两条恢复路径
+       * 都会跳过，最小化还原触发浏览器原生播放才看起来恢复。
+       */
+      let shouldPlay = false
+      /** 主动暂停/拆除时的抑制标记：不把内部 pause 当成故障再次拉起。 */
+      let suspendPlayback = false
+      /**
+       * 暂停抖动刹车。
+       *
+       * `pause` 事件要立刻拉起（等 4 秒看门狗就晚了），但如果系统自己在反复 pause
+       * （后台省电策略与我们抢同一件事），贴身的 play/pause 会变成事件风暴：
+       * 每次拉起都唤醒一次解码器。5 秒内第 4 次就说明不是"意外暂停"而是拉锯，
+       * 放手交给看门狗 —— 它本来就是为"没有事件可监听"的场合准备的。
+       */
+      let pauseResumeTimes = []
+      const pauseFlapping = () => {
+        const now = Date.now()
+        pauseResumeTimes = pauseResumeTimes.filter((at) => now - at < 5000)
+        pauseResumeTimes.push(now)
+        return pauseResumeTimes.length > 3
+      }
+      /**
+       * 静帧自愈（二次修复）：只看播放进度是否真的在增长。
+       *
+       * 真实故障里 video.paused 一直是 false，但 currentTime 与
+       * getVideoPlaybackQuality().totalVideoFrames 长时间完全不变 —— 元素还"在播"，
+       * 解码/合成却已经停了。只检查 paused 的看门狗因此永远不动作。
+       * 这里用一个有上限的状态机：观测 → 温和恢复 → 强制重建 → 静帧降级。
+       */
+      const STALL_GRACE_TICKS = 2
+      const STALL_TRIES_TO_GENTLE = 2
+      const STALL_TRIES_TO_REBUILD = 2
+      const STALL_MAX_REBUILDS = 1
+      let stallStage = 'idle' // idle | gentle | rebuilt | degraded
+      let stallTicks = 0
+      let stallGrace = 0
+      let stallLast = null
+      let stallRebuilds = 0
       /** 最后一次决策（设置页要显示"当前对比度"）。 */
       let lastDecision = null
       /**
@@ -2983,17 +3033,67 @@ window.__ModuleLoader__.load({
         return sheetEl
       }
 
+      const prefersReducedMotion = () => {
+        try {
+          return window.matchMedia !== undefined && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        } catch {
+          return false
+        }
+      }
+
+      /**
+       * 给进度观测装一次基线：挂载、换源、可见性恢复、reduce 关闭后都要调用。
+       * 宽限两个 tick（8 秒）再开始判定，避免把正常缓冲误判成静帧。
+       * keepRebuildCount 用于"同一素材内部恢复"，不重置强制重建的额度。
+       */
+      const armStallWatch = ({ stage = 'idle', keepRebuildCount = false, resetDegraded = false } = {}) => {
+        // 冻结终态只能由真正挂载新媒体解除；可见性/动态效果切换不能把它复活。
+        if (stallStage === 'degraded' && !resetDegraded) return
+        stallStage = stage
+        stallTicks = 0
+        stallGrace = STALL_GRACE_TICKS
+        stallLast = null
+        if (!keepRebuildCount) stallRebuilds = 0
+        const el = mediaEl
+        if (el !== null) {
+          try { el.removeAttribute('data-dsa-wall-stall') } catch { /* 不支持则忽略 */ }
+        }
+        if (base !== null) {
+          try { base.removeAttribute('data-dsa-wall-stall') } catch { /* 不支持则忽略 */ }
+        }
+      }
+
+      /** 停掉并拆净一个视频节点；不动全局 shouldPlay（换素材时新视频还要播）。 */
+      const disposeVideo = (video) => {
+        if (video === null || video.tagName !== 'VIDEO') return
+        try {
+          suspendPlayback = true
+          video.onloadeddata = null
+          video.oncanplay = null
+          video.onplaying = null
+          video.onpause = null
+          video.onerror = null
+          video.pause()
+          video.removeAttribute('src')
+          video.load()
+        } catch {
+          /* 已经停了 */
+        } finally {
+          suspendPlayback = false
+        }
+      }
+
       const dropMedia = () => {
         if (base === null) return
         // 视频要显式 pause + 清 src，否则元素移除后解码器仍可能挂一会儿。
         if (mediaEl !== null && mediaEl.tagName === 'VIDEO') {
-          try {
-            mediaEl.pause()
-            mediaEl.removeAttribute('src')
-            mediaEl.load()
-          } catch {
-            /* 已经停了 */
-          }
+          shouldPlay = false
+          disposeVideo(mediaEl)
+        }
+        // 待换入的节点还没进树，也一起拆掉 —— 否则它自己还在后台解码。
+        if (swapPending !== null) {
+          disposeVideo(swapPending)
+          swapPending = null
         }
         base.remove()
         base = null
@@ -3010,7 +3110,7 @@ window.__ModuleLoader__.load({
        * 全量替换（浏览器重解析整张表），60–240 格/秒就是每秒几十毫秒的主线程占用，
        * 表现就是"一格一格跳、跟不上鼠标"。内联赋值只改一个计算属性，几乎免费。
        *
-       * 另外补一个 scale：模糊会把边缘吸进一圈透明，放大 6% 补掉。没模糊时必须回到 1，
+       * 另外补一个 scale：模糊会把边缘吸进一圈透明，放大 6% 补掉。没模糊时必须回到不缩放，
        * 否则壁纸被放大后会糊掉边角。
        *
        * @param {{ blur: number, saturate: number }} resolved 已解析的预设参数。
@@ -3019,14 +3119,19 @@ window.__ModuleLoader__.load({
         if (base === null) return
         const blur = Number.isFinite(resolved.blur) ? resolved.blur : 0
         const saturate = Number.isFinite(resolved.saturate) ? resolved.saturate : 1
-        base.style.filter = `blur(${blur}px) saturate(${saturate})`
-        base.style.transform = `scale(${blur > 0 ? 1.06 : 1})`
+        // 恒等值必须写 `none`，不能写 `blur(0px) saturate(1)`：后者**不是**恒等运算 ——
+        // 它会让 Chromium 给壁纸层建一个带滤镜的合成层，全屏视频因此丢掉直接合成
+        // （overlay / zero-copy）通路，每帧都要多走一遍全屏滤镜 + 重采样。出厂预设全是
+        // blur 0 / saturate 1，等于所有人都在为"什么都没做"付这份钱，拖滑杆时还更容易掉帧。
+        const filtered = blur > 0 || saturate !== 1
+        base.style.filter = filtered ? `blur(${blur}px) saturate(${saturate})` : 'none'
+        base.style.transform = blur > 0 ? 'scale(1.06)' : 'none'
       }
 
       /**
        * 把"壁纸层骨架 + 颜色变量"整段写进样式表。
        *
-       * 注意这里写的是**常量基线**（blur 0 / saturate 1）：真值由 applyVisual() 内联盖上。
+       * 注意这里写的是**常量基线**（不过滤、不缩放）：真值由 applyVisual() 内联盖上。
        * 于是拖模糊/浓度时这份 CSS 文本一个字都不变，下面的 `css === lastCss` 直接短路。
        *
        * @param {Record<string, string>} tokens deriveTokens 的输出。
@@ -3044,12 +3149,15 @@ window.__ModuleLoader__.load({
           // 这里绝不能用 surfaceBlur —— 那是预设的"面板磨砂"档，之前用它做主模糊，
           // 结果可读优先预设一上来就把壁纸糊掉 24px，用户看到的是"背景不显示"。
           //
-          // 这里写的是**常量基线**（blur 0 / saturate 1 / scale 1），真值由 applyVisual()
+          // 这里写的是**常量基线**（不过滤、不缩放），真值由 applyVisual()
           // 用内联样式盖上去。为什么：拖模糊或色彩浓度时，如果 CSS 文本里带着数值，
           // 每一格都要重建整段样式表 + `style.textContent` 全量替换（浏览器要重解析一整张
           // 表），那是几十毫秒级的活；改成内联后这两根滑杆拖动时 CSS 文本一个字都不变，
           // `lastCss` 直接短路，每格只剩一次廉价的属性赋值。
-          'filter:blur(0px) saturate(1);transform:scale(1);}',
+          //
+          // 基线用 `none` 而不是 `blur(0px) saturate(1)`：后者会让壁纸层常驻一个滤镜合成层，
+          // 全屏视频就此丢掉直接合成通路（见 applyVisual）。
+          'filter:none;transform:none;}',
           '.dsa-wall-cover{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block;}',
           '.dsa-wall-scrim{position:absolute;inset:0;}',
           // 画布本身也放空。body 的底色就是 var(--dsw-alias-bg-base)，令牌顶掉之后它自己就透了，
@@ -3321,12 +3429,51 @@ window.__ModuleLoader__.load({
         }
       }
 
-      /** 挂素材本体；图与视频分两路（视频要静音循环 + 失败降级）。 */
-      const mountMedia = () => {
+      /**
+       * 唯一的起播入口：显式 play，而不是等浏览器替我们解释 autoplay。
+       *
+       * play() 是幂等的；真正会拒绝的路径（还没数据、系统媒体策略）由 canplay、
+       * visibilitychange 与看门狗再试。这里绝不因一次拒绝把 shouldPlay 改成 false。
+       */
+      const ensurePlaying = (el = mediaEl) => {
+        // 已确认是渲染/解码级冻结：保留静帧，不再由 pause/canplay 等路径反复拉起。
+        if (stallStage === 'degraded') return
+        if (!alive || suspendPlayback || shouldPlay !== true || cfg === null || cfg.enabled !== true) return
+        if (el === null || el.tagName !== 'VIDEO' || el !== mediaEl) return
+        if (document.hidden || prefersReducedMotion()) return
+        try {
+          const played = el.play()
+          if (played !== undefined && typeof played.catch === 'function') played.catch(() => {})
+        } catch {
+          /* 解码器尚未就绪：后续 canplay / 看门狗会重试 */
+        }
+      }
+
+      /** 比较素材身份时忽略恢复专用的缓存绕过参数，保留原 URL 的相对形式。 */
+      const canonicalSource = (source) => {
+        const text = String(source)
+        const queryAt = text.indexOf('?')
+        if (queryAt < 0) return text
+        const path = text.slice(0, queryAt)
+        const query = text.slice(queryAt + 1)
+        const kept = query.split('&').filter((part) => part !== 'dsa_rebuild' && !part.startsWith('dsa_rebuild='))
+        return kept.length > 0 ? `${path}?${kept.join('&')}` : path
+      }
+
+      /**
+       * 挂素材本体；图与视频分两路（视频要静音循环 + 失败降级）。
+       *
+       * `rebuilt` 是"卡死后强制重建"那一路：**先让新节点解出首帧，再换掉旧节点**。
+       * 顺序反过来（先拆旧的、再挂新的）会在自动恢复的瞬间露出垫底色 —— 这个动作本来
+       * 是悄悄修好的，闪一下黑比卡住还显眼。同理，重建失败**不撤壁纸**：旧节点留着
+       * 停在最后一帧，直接进静帧降级。
+       */
+      const mountMedia = (rebuilt = false, sourceOverride = '') => {
         if (cfg === null || base === null) return
         // 只跟素材有关。换预设/拖滑杆只改颜色与幕，不要碰素材本体 ——
         // 视频重挂要重新解码，拖一下滑杆就黑一帧，看着就是"卡"。
-        const key = `${cfg.file}|${cfg.kind}`
+        const source = sourceOverride || cfg.src
+        const key = `${cfg.file}|${cfg.kind}|${canonicalSource(source)}`
         if (key === mountedKey) return
         mountedKey = key
         const old = mediaEl
@@ -3337,34 +3484,102 @@ window.__ModuleLoader__.load({
         next.setAttribute('aria-hidden', 'true')
         if (next.tagName === 'VIDEO') {
           next.muted = true
+          next.defaultMuted = true
           next.loop = true
-          next.autoplay = true
+          // autoplay 只作为浏览器提示；是否播放以 shouldPlay 为唯一真相。
+          shouldPlay = !prefersReducedMotion()
+          next.autoplay = shouldPlay
           next.playsInline = true
           next.preload = 'auto'
-          // 尊重系统"减少动态效果"：干脆不播，停成一张静帧。
-          //
-          // 这里曾经设成 `autoplay = false; loop = false` —— 那等于"允许它播、
-          // 但播到结尾不回头"：一旦有别的路径（浏览器恢复播放、用户点了一下）
-          // 让它跑起来，5 秒后就僵在最后一帧，用户看到的就是"动着动着不动了"。
-          // 现在的语义是**从一开始就不播**，并把 autoplay 这个"该不该播"的开关
-          // 关掉，看门狗据此也不会去把它叫醒。
-          if (window.matchMedia !== undefined && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-            next.autoplay = false
-          }
+        } else {
+          shouldPlay = false
         }
-        next.src = cfg.src
+        // 重建时新旧两个节点短暂并存，换入那一帧才交替。
+        const deferred = rebuilt && next.tagName === 'VIDEO'
+        if (deferred) {
+          swapPending = next
+          // 兜底：真等不到首帧（解码器彻底挂了）也不能一直挂着，8 秒后按失败收场。
+          window.setTimeout(() => {
+            if (swapPending === next) failSwap(next)
+          }, 8000)
+        } else {
+          // 换素材时旧解码器也要立即释放；不能只把节点从 DOM 摘掉等 GC。
+          disposeVideo(old)
+        }
+        /** 新节点已经能出帧：这一帧才把旧的换下去。 */
+        const commitSwap = () => {
+          if (!alive || base === null) return
+          // 取样必须在换下去之前做：节点一旦被 dispose，画面就是黑的。
+          const analysis = sampleFrom(next)
+          if (analysis !== null) decideAndApply(analysis)
+          swapPending = null
+          disposeVideo(old)
+          base.replaceChild(next, old)
+          mediaEl = next
+          // 重建只是同一个素材的新节点：阶段从 rebuilt 继续，不返还强制重建额度。
+          armStallWatch({ stage: 'rebuilt', keepRebuildCount: true })
+          ensurePlaying(next)
+        }
+        /** 新节点没救活：旧节点原样停在最后一帧，明确进入静帧降级。 */
+        const failSwap = (failed) => {
+          const keep = mediaEl
+          disposeVideo(failed)
+          if (swapPending === failed) swapPending = null
+          // 身份键换回"原素材"：否则下一次 sync（动一下滑杆）会因为 key 不匹配
+          // 重新挂载，等于既把降级终态解开，又白跑一轮重试。
+          if (alive && cfg !== null) mountedKey = `${cfg.file}|${cfg.kind}|${canonicalSource(cfg.src)}`
+          if (keep !== null && keep.tagName === 'VIDEO') degradeStall(keep)
+        }
         next.onloadeddata = () => {
           if (!alive) return
+          if (deferred) {
+            if (next === swapPending) commitSwap()
+            return
+          }
+          if (next !== mediaEl) return
           // 图/视频都取一次样：hint 只是"第一时间不要闪错色"，实际画面才是结论。
           const analysis = sampleFrom(next)
           if (analysis !== null) decideAndApply(analysis)
+          // 冷启动常落在 Electron 的后台媒体策略窗口里：首帧到位后主动起播，
+          // 不把恢复的机会押在 autoplay 属性或之后的最小化事件上。
+          ensurePlaying(next)
+        }
+        next.oncanplay = () => ensurePlaying(next)
+        next.onplaying = () => {
+          if (!alive || next !== mediaEl || document.hidden || prefersReducedMotion()) return
+          // 浏览器可能在无声无息中清了 autoplay；恢复插件记录的意图，避免
+          // 之后暂停时又丢掉唯一的恢复开关。
+          next.autoplay = true
+        }
+        next.onpause = () => {
+          // 内部暂停、拆除、销毁由 suspendPlayback / alive 挡住；这里只处理
+          // 系统策略或外部造成的意外暂停。但 5 秒内被拉起 3 次说明我们在和系统
+          // 省电策略抢方向盘，放手交给 4 秒看门狗，别再贴身互搏。
+          if (!alive || next !== mediaEl || suspendPlayback || !shouldPlay) return
+          if (pauseFlapping()) {
+            wallLog('暂停抖动，交给看门狗')
+            return
+          }
+          ensurePlaying(next)
         }
         next.onerror = () => {
+          if (!alive) return
+          if (deferred) {
+            // 新 URL 拉不到（404 / 协议不对）：保住旧画面，别把整层壁纸撤掉。
+            if (next === swapPending) failSwap(next)
+            return
+          }
+          if (next !== mediaEl) return
           // 素材坏了：把壁纸撤掉，界面回到原生外观 —— 比留一片黑好。
           clearAll()
         }
-        base.replaceChild(next, old)
-        mediaEl = next
+        next.src = source
+        if (!deferred) {
+          base.replaceChild(next, old)
+          mediaEl = next
+          armStallWatch(rebuilt ? { stage: 'rebuilt', keepRebuildCount: true } : { resetDegraded: true })
+          ensurePlaying(next)
+        }
       }
 
       const clearAll = () => {
@@ -3381,6 +3596,7 @@ window.__ModuleLoader__.load({
           cfg === null ||
           cfg.enabled !== next.enabled ||
           cfg.file !== next.file ||
+          (cfg.src ?? '') !== (next.src ?? '') ||
           cfg.preset !== next.preset ||
           cfg.scrim !== next.scrim ||
           cfg.blur !== next.blur ||
@@ -3398,7 +3614,7 @@ window.__ModuleLoader__.load({
         // 画面摘要优先用"真取样到的那份"：换预设/换素材都不该把已经量到的画面丢掉 ——
         // 丢掉的后果是对比度退回出厂代表色去算，和眼前的实际观感对不上。
         // mountedKey 还是上一份素材的键，所以"新配置的键和它一样"就等于没换素材。
-        const sameMedia = mountedKey === `${next.file}|${next.kind}`
+        const sameMedia = mountedKey === `${next.file}|${next.kind}|${canonicalSource(next.src)}`
         const hint = Array.isArray(next.hint) ? next.hint : []
         const sampled = sameMedia && lastDecision !== null ? lastDecision.analysis : null
         const analysis = sampled ?? (hint.length > 0 ? analyzeColors(hint) : null)
@@ -3416,10 +3632,8 @@ window.__ModuleLoader__.load({
         window.setTimeout(() => {
           if (alive && cfg !== null && cfg.enabled === true) probe()
         }, 1200)
-        // 新挂上的视频可能还没起播（`preload` 刚回来、或 `prefers-reduced-motion`
-        // 关掉了 autoplay）。这里不再单写一段 play()，交给下面的看门狗统一管：
-        // 它每 4 秒看一次"该播却没播"，是同一个判断的唯一入口。
-        // 代价是冷启动最多多等一个 tick —— 换来的是"恢复播放"只有一处逻辑。
+        // 新视频在挂载、loadeddata、canplay 三处都会显式起播；下面看门狗
+        // 兜住系统策略造成的静默暂停，冷启动不必等一个 4 秒 tick。
       }
 
       /** 后台标签页/失焦：暂停视频 —— 别在用户看不见的时候烧 GPU。 */
@@ -3427,48 +3641,187 @@ window.__ModuleLoader__.load({
         if (mediaEl === null || mediaEl.tagName !== 'VIDEO') return
         if (document.hidden) {
           try {
+            suspendPlayback = true
             mediaEl.pause()
           } catch {
             /* 已暂停 */
+          } finally {
+            suspendPlayback = false
           }
-        } else if (mediaEl.autoplay) {
-          const played = mediaEl.play()
-          if (played !== undefined && typeof played.catch === 'function') played.catch(() => {})
+        } else {
+          armStallWatch({ keepRebuildCount: true })
+          ensurePlaying(mediaEl)
         }
       }
       document.addEventListener('visibilitychange', onVisibility)
 
+      /** 系统"减少动态效果"可在运行中切换：开启时静帧，关闭后按配置恢复。 */
+      let motionQuery = null
+      const onMotionChange = () => {
+        if (!alive || mediaEl === null || mediaEl.tagName !== 'VIDEO') return
+        if (prefersReducedMotion()) {
+          try {
+            suspendPlayback = true
+            mediaEl.pause()
+          } catch {
+            /* 已暂停 */
+          } finally {
+            suspendPlayback = false
+          }
+        } else {
+          shouldPlay = cfg !== null && cfg.enabled === true
+          armStallWatch({ keepRebuildCount: true })
+          ensurePlaying(mediaEl)
+        }
+      }
+      try {
+        if (window.matchMedia !== undefined) {
+          motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)')
+          if (typeof motionQuery.addEventListener === 'function') motionQuery.addEventListener('change', onMotionChange)
+          else if (typeof motionQuery.addListener === 'function') motionQuery.addListener(onMotionChange)
+        }
+      } catch {
+        motionQuery = null
+      }
+
       /**
-       * 自愈看门狗：把"自己停下来的"视频拉回来。
+       * 自愈看门狗：两层判断。
        *
-       * 为什么需要（用户报的是"主题的视频动着动着突然不动了"）：这条链路上
-       * **只有 `visibilitychange` 一个恢复入口**。而视频停下来的原因不止它：
+       * 第一层（老逻辑）：paused 为真 → 直接起播。系统静默暂停、休眠唤醒、
+       * occlusion 解除这些没有事件可监听的路径靠它兜住。
        *
-       *   · Chromium 的媒体优化（MediaOptimization）判定长时不可见 → 静默 `pause()`，
-       *     不派发任何事件，`document.hidden` 仍然是 `false`；
-       *   · 系统休眠 / 唤醒 → 解码器被挂起，回来时停在原地；
-       *   · 窗口被完全遮挡（occlusion）之后又解除，某些路径下同样不给 visibilitychange。
+       * 第二层（二次修复）：paused 为假也不等于"在播"。真实故障里
+       * currentTime 与 totalVideoFrames 长时间一动不动，画面却冻在某一帧 ——
+       * 元素仍是播放态，解码/合成已经停了。所以每个 tick 再比较一次进度，
+       * 用有上限的状态机恢复：观测 → 温和恢复 → 强制重建 → 静帧降级。
+       * 拿不到质量 API 时完全跳过第二层，绝不凭猜测重建视频。
        *
-       * 这几种情况都没有事件可监听，所以只能轮询。条件卡得很死：
-       *   页面可见 + 是个视频 + `autoplay`（说明"本来就该播"）+ 确实 `paused`
-       *   + 没播到结尾（`ended`）→ 才拉一次。
-       * `prefers-reduced-motion` 的用户 `autoplay` 是 false，天然被排除。
-       *
-       * 开销：每 tick 只读四个属性；页面不可见时第一句就 return。
-       * 4 秒是本机实测的感受下限 —— 更密没有意义（用户已经在等），更疏会明显"愣一下"。
+       * 开销：每 tick 只读几个属性；页面不可见时第一句就 return。
        */
       const HEAL_TICK_MS = 4000
+
+      /** 读一次进度快照；API 不可用时返回 null，表示"不要做进度判定"。 */
+      const readProgress = (el) => {
+        try {
+          if (typeof el.currentTime !== 'number' || !Number.isFinite(el.currentTime)) return null
+          if (typeof el.getVideoPlaybackQuality !== 'function') return null
+          const quality = el.getVideoPlaybackQuality()
+          if (quality === null || typeof quality !== 'object') return null
+          if (!Number.isFinite(quality.totalVideoFrames)) return null
+          return { time: el.currentTime, frames: quality.totalVideoFrames }
+        } catch {
+          return null
+        }
+      }
+
+      /** 时间与帧都一动不动才算停滞；只有一项在走就当正常（如帧计数延迟上报）。 */
+      const isStalled = (before, after) =>
+        Math.abs(after.time - before.time) < 0.001 && after.frames === before.frames
+
+      /** 温和恢复：回到起点重新 play，并给新一轮宽限期。 */
+      const softRecover = (el) => {
+        try { el.currentTime = 0 } catch { /* 元数据未就绪时忽略 */ }
+        ensurePlaying(el)
+        stallTicks = 0
+        stallGrace = STALL_GRACE_TICKS
+        stallLast = null
+        wallLog('静帧自愈：时间与帧均无进展，回到起点重新播放')
+      }
+
+      /**
+       * 强制重建：同 URL 换节点会复用已经卡住的媒体通道，所以换一个**新地址**再建解码会话。
+       *
+       * 用字符串拼接而不是 `new URL()`：`cfg.src` 是宿主给的 origin-form 路径
+       * （`/xxx?path=...`），走 URL 解析反而要给它编一个 base —— 编错了就得到一个
+       * 根本不存在的 origin，最后渲染成"壁纸被撤掉"。拼接只有两种形态，都是对的。
+       */
+      const rebuildVideo = () => {
+        if (cfg === null || base === null || mediaEl === null) return
+        wallLog('静帧自愈：温和恢复无效，强制重建视频节点')
+        stallRebuilds += 1
+        // `dsa_rebuild` 只用于缓存绕过，不写回 cfg.src、不落盘；已有查询参数原样保留。
+        const raw = String(cfg.src)
+        const separator = raw.includes('?') ? '&' : '?'
+        const recoveredSource = `${raw}${separator}dsa_rebuild=${Date.now()}`
+        // 素材本身没换，所以保留重建额度；canonicalSource 会忽略 dsa_rebuild。
+        mountedKey = ''
+        mountMedia(true, recoveredSource)
+      }
+
+      /** 最终降级：停手，保留最后一帧。不新增 UI，也不自动刷新页面（会丢用户状态）。 */
+      const degradeStall = (el) => {
+        stallStage = 'degraded'
+        try { el.setAttribute('data-dsa-wall-stall', 'frozen') } catch { /* 忽略 */ }
+        try { if (base !== null) base.setAttribute('data-dsa-wall-stall', 'frozen') } catch { /* 忽略 */ }
+        try {
+          console.warn('[dsa-wall] 视频播放进度持续停滞，已停止重试并保留最后一帧作为静帧壁纸')
+        } catch { /* 忽略 */ }
+      }
+
+      /** 每个 tick 的进度判定；只在插件确实想播、元素确实该动时才动手。 */
+      const checkStallProgress = () => {
+        if (!alive || cfg === null || cfg.enabled !== true) return
+        // 正在等新节点首帧：旧节点冻着是预期内的，此刻判定它停滞只会把刚发起的
+        // 重建又判成失败。重建自己的 8 秒兜底会收场。
+        if (swapPending !== null) return
+        const el = mediaEl
+        if (el === null || el.tagName !== 'VIDEO' || el !== mediaEl) return
+        if (document.hidden || !shouldPlay || suspendPlayback || prefersReducedMotion()) return
+        if (el.paused || el.ended || stallStage === 'degraded') return
+
+        const progress = readProgress(el)
+        if (progress === null) return
+        if (stallGrace > 0) {
+          stallGrace -= 1
+          stallLast = progress
+          stallTicks = 0
+          return
+        }
+        if (stallLast === null) {
+          stallLast = progress
+          return
+        }
+        if (!isStalled(stallLast, progress)) {
+          // 进度恢复：阶段复位，但强制重建的额度不返还。
+          stallLast = progress
+          stallTicks = 0
+          if (stallStage !== 'idle' && stallStage !== 'degraded') {
+            stallStage = 'idle'
+            try { el.removeAttribute('data-dsa-wall-stall') } catch { /* 忽略 */ }
+            try { if (base !== null) base.removeAttribute('data-dsa-wall-stall') } catch { /* 忽略 */ }
+          }
+          return
+        }
+
+        stallLast = progress
+        stallTicks += 1
+        if (stallStage === 'idle' && stallTicks >= STALL_TRIES_TO_GENTLE) {
+          stallStage = 'gentle'
+          softRecover(el)
+        } else if (stallStage === 'gentle' && stallTicks >= STALL_TRIES_TO_REBUILD) {
+          if (stallRebuilds >= STALL_MAX_REBUILDS) {
+            degradeStall(el)
+          } else {
+            stallStage = 'rebuilt'
+            stallTicks = 0
+            rebuildVideo()
+          }
+        } else if (stallStage === 'rebuilt' && stallTicks >= STALL_TRIES_TO_REBUILD) {
+          degradeStall(el)
+        }
+      }
+
       let healTimer = 0
       const healIfStalled = () => {
         if (!alive || cfg === null || cfg.enabled !== true) return
         const el = mediaEl
         if (el === null || el.tagName !== 'VIDEO') return
-        if (document.hidden) return
-        if (el.autoplay !== true) return
-        if (!el.paused || el.ended) return
-        wallLog('自愈：视频停住了，重新起播')
-        const played = el.play()
-        if (played !== undefined && typeof played.catch === 'function') played.catch(() => {})
+        if (document.hidden || !shouldPlay || suspendPlayback || prefersReducedMotion()) return
+        if (el.paused && !el.ended) {
+          wallLog('自愈：视频停住了，重新起播')
+          ensurePlaying(el)
+        }
+        checkStallProgress()
       }
       const startHeal = () => {
         if (healTimer !== 0) return
@@ -3549,6 +3902,7 @@ window.__ModuleLoader__.load({
           return (
             cfg.enabled === next.enabled &&
             cfg.file === next.file &&
+            (cfg.src ?? '') === (next.src ?? '') &&
             cfg.preset === next.preset &&
             cfg.scrim === next.scrim &&
             cfg.blur === next.blur &&
@@ -3603,6 +3957,15 @@ window.__ModuleLoader__.load({
         destroy() {
           alive = false
           document.removeEventListener('visibilitychange', onVisibility)
+          try {
+            if (motionQuery !== null) {
+              if (typeof motionQuery.removeEventListener === 'function') motionQuery.removeEventListener('change', onMotionChange)
+              else if (typeof motionQuery.removeListener === 'function') motionQuery.removeListener(onMotionChange)
+            }
+          } catch {
+            /* 清理失败不影响销毁 */
+          }
+          motionQuery = null
           // 看门狗必须先停：它在 interval 里碰 mediaEl，销毁后再跑会去操作已拆掉的 DOM。
           stopHeal()
           if (themeObserver !== null) {

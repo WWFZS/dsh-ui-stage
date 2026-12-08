@@ -2240,10 +2240,13 @@ await check('主题壁纸：点预设当场换掉屏幕上的观感（不止广�
   // 任何面板上都不许再叠背后模糊：它会糊掉列里自己的正文 —— 这正是
   // "设置页的字清楚、对话窗口整个是模糊的"那个 bug 的根。
   assert.ok(!/backdrop-filter:\s*blur/.test(beforeCss), `样式表里又出现了背后模糊：${beforeCss.slice(0, 200)}`)
-  // 但壁纸层自己该糊：磨砂感只能落在壁纸层上，才不影响字。
-  // **只由「壁纸模糊」那根管**（`blur`），不再吃预设的 surfaceBlur —— 用后者当主模糊
-  // 会让「可读优先」一上手就把壁纸糊掉 24px，用户看到的就是"背景不显示"。
-  assert.ok(beforeCss.includes('filter:blur(0px)'), `壁纸层不该被预设糊掉：${beforeCss.slice(0, 200)}`)
+  // 但壁纸层自己不预设任何滤镜：磨砂只能由「壁纸模糊」那根滑杆在运行时内联盖上。
+  // **不能吃预设的 surfaceBlur** —— 用后者当主模糊会让「可读优先」一上手就把壁纸
+  // 糊掉 24px，用户看到的就是"背景不显示"。也不能把 `blur(0px) saturate(1)` 写进
+  // 基线：那不是恒等运算，会给全屏视频常驻一个滤镜合成层（见 applyVisual 的注释）。
+  const layerRule = (/\.dsa-wall\{([^}]*)\}/.exec(beforeCss) || [])[1] || ''
+  assert.ok(layerRule.includes('filter:none'), `壁纸层不该被预设糊掉：${beforeCss.slice(0, 200)}`)
+  assert.ok(!/blur\([1-9]/.test(layerRule), `壁纸层基线带着模糊半径：${layerRule}`)
   const matte = findAll(tree, 'dsa-set-preset').find((node) => texts({ children: node.children }).includes('亮'))
   assert.ok(matte, '找不到「亮」预设')
   matte.props.onClick()
@@ -2278,10 +2281,13 @@ await check('壁纸视频有自愈看门狗：该播却没播时才拉，且尊�
   assert.ok(heal !== null, '找不到 healIfStalled —— 壁纸视频停了就再没人拉回来')
   const body = heal[1]
   assert.ok(body.includes('document.hidden'), '看门狗没有排除"页面本来就不可见"')
-  assert.ok(body.includes('el.autoplay'), '看门狗没有区分"本来就该播"与"故意不播"')
+  // "该不该播"只能读插件自己记的意图：`autoplay` 是浏览器能改写的属性，
+  // 冷启动那次事故正是它被清掉之后两条恢复路径一起沉默。
+  assert.ok(body.includes('shouldPlay'), '看门狗没有按插件记录的播放意图判断')
+  assert.ok(!/\.autoplay\b/.test(body), '看门狗又去读浏览器可改写的 autoplay 了')
   assert.ok(body.includes('el.paused'), '看门狗没有判断"确实停住了"')
   assert.ok(body.includes('el.ended'), '看门狗没有排除"播到结尾"')
-  assert.ok(body.includes('.play()'), '看门狗没有真的去起播')
+  assert.ok(body.includes('ensurePlaying'), '看门狗绕过了统一的起播入口')
 
   // ② 看门狗必须挂在真实定时器上，且在 destroy 里收掉（否则销毁后还在碰 DOM）。
   assert.ok(/setInterval\(healIfStalled/.test(src), '看门狗没有挂到 setInterval')
@@ -2289,13 +2295,14 @@ await check('壁纸视频有自愈看门狗：该播却没播时才拉，且尊�
   const destroy = src.slice(src.indexOf('destroy() {'), src.indexOf('destroy() {') + 600)
   assert.ok(/stopHeal\(\)/.test(destroy), 'destroy 没有停掉看门狗')
 
-  // ③ 减少动态效果：只关 autoplay（= 从头就不播），**不许再关 loop**。
-  //    关 loop 的旧写法意味着"允许播、但不回头"，一旦有别的路径让它跑起来，
-  //    就停在最后一帧 —— 那正是用户看到的那个症状。
-  const reduceBlock = /prefers-reduced-motion: reduce[\s\S]{0,400}?\n          \}/.exec(src)
-  assert.ok(reduceBlock !== null, '找不到 prefers-reduced-motion 分支')
-  assert.ok(reduceBlock[0].includes('next.autoplay = false'), '减少动态效果没有关掉 autoplay')
-  assert.ok(!reduceBlock[0].includes('next.loop = false'), '减少动态效果又在关 loop —— 会停在最后一帧')
+  // ③ 减少动态效果：**不许关 loop**。关 loop 的旧写法意味着"允许播、但不回头"，
+  //    一旦有别的路径让它跑起来，就停在最后一帧 —— 那正是用户看到的那个症状。
+  //    现在的语义是"从一开始就不播"：意图写进 shouldPlay，autoplay 只是浏览器提示。
+  assert.ok(src.includes('shouldPlay = !prefersReducedMotion()'), '减少动态效果没有落到播放意图上')
+  const play = /const ensurePlaying = \([\s\S]{0,700}?\n      \}/.exec(src)
+  assert.ok(play !== null, '找不到 ensurePlaying —— 起播入口没了')
+  assert.ok(play[0].includes('prefersReducedMotion()'), '起播前没有重新检查"减少动态效果"')
+  assert.ok(!/next\.loop = false/.test(src), '又在关 loop —— 会停在最后一帧')
 })
 
 console.log('')
